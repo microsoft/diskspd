@@ -1077,7 +1077,23 @@ static bool doWorkUsingIOCompletionPorts(ThreadParameters *p, HANDLE hCompletion
 
             for (ULONG i = 0; i < cCompleted; i++)
             {
-                completeIOat(p, IORequest::OverlappedToIORequest(ovlEntry[i].lpOverlapped), ovlEntry[i].dwNumberOfBytesTransferred, ullCompletionTime);
+                IORequest *pCompletedIORequest = IORequest::OverlappedToIORequest(ovlEntry[i].lpOverlapped);
+
+                // The OVERLAPPED carries the final NTSTATUS of the IO. A failed IO must not be
+                // accounted as a completed IO (it would inflate IOPS and deflate latency); treat
+                // it as fatal for the thread, consistent with the IoRing path.
+                NTSTATUS status = static_cast<NTSTATUS>(ovlEntry[i].lpOverlapped->Internal);
+                if (!NT_SUCCESS(status))
+                {
+                    UINT32 iIORequest = (UINT32)(pCompletedIORequest - &p->vIORequest[0]);
+                    Diagnostics::PrintError("t[%u:%u] error in completed %s I/O (ntstatus: 0x%08x) %s\n", p->ulThreadNo, iIORequest,
+                        (pCompletedIORequest->GetIoType() == IOOperation::ReadIO ? "read" : "write"),
+                        static_cast<UINT32>(status), FormatErrorMessage(static_cast<DWORD>(status)).c_str());
+                    fOk = false;
+                    goto cleanup;
+                }
+
+                completeIOat(p, pCompletedIORequest, ovlEntry[i].dwNumberOfBytesTransferred, ullCompletionTime);
                 requestQueue.Add(ovlEntry[i].lpOverlapped);
             }
 
@@ -1142,7 +1158,13 @@ VOID CALLBACK fileIOCompletionRoutine(DWORD dwErrorCode, DWORD dwBytesTransferre
     //check error code
     if (0 != dwErrorCode)
     {
-        Diagnostics::PrintError("Thread %u failed executing an I/O operation (error code: %u)\n", p->ulThreadNo, dwErrorCode);
+        // Abandoning the request without reissue would silently reduce the effective queue
+        // depth for the remainder of the run. Fail the run instead (unless already stopping).
+        if (g_bRun)
+        {
+            Diagnostics::PrintError("Thread %u failed executing an I/O operation (error code: %u)\n", p->ulThreadNo, dwErrorCode);
+            g_bThreadError = TRUE;
+        }
         goto cleanup;
     }
 
@@ -1159,6 +1181,9 @@ VOID CALLBACK fileIOCompletionRoutine(DWORD dwErrorCode, DWORD dwBytesTransferre
         if (!SUCCEEDED(hr))
         {
             Diagnostics::PrintError("t[%u:%u] error during %s hresult: 0x%08x)\n", p->ulThreadNo, pIORequest->GetCurrentTargetIndex(), (pIORequest->GetIoType() == IOOperation::ReadIO ? "read" : "write"), hr);
+
+            // the request slot is lost; see above
+            g_bThreadError = TRUE;
         }
     }
 
@@ -1208,6 +1233,11 @@ static bool doWorkUsingCompletionRoutines(ThreadParameters *p)
             fOk = false;
             goto cleanup;
         }
+    }
+
+    if (g_bThreadError)
+    {
+        fOk = false;
     }
 cleanup:
     return fOk;
@@ -1989,6 +2019,13 @@ DWORD WINAPI threadFunc(LPVOID cookie)
             p->pResults->vTargetResults[i].writeBucketizer.Initialize(ioBucketDuration, expectedNumberOfBuckets);
         }
 
+        // preallocate latency counters so that the IO path does not allocate
+        if (p->pTimeSpan->GetMeasureLatency())
+        {
+            const UINT32 ulWriteRatio = p->vTargets[i].GetWriteRatio();
+            p->pResults->vTargetResults[i].ReserveLatency(ulWriteRatio < 100, ulWriteRatio > 0);
+        }
+
         //
         // Copy effective distribution range to results for reporting (may be empty)
         //
@@ -2213,6 +2250,13 @@ cleanup:
     if (!fOk)
     {
         g_bThreadError = TRUE;
+    }
+
+    // IO accounting has stopped: convert collected latencies into the reported histograms.
+    // The master thread reads results only after all workers have exited.
+    for (auto& targetResults : p->pResults->vTargetResults)
+    {
+        targetResults.FlushLatency();
     }
 
     // free NV tokens

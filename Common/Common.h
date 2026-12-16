@@ -635,6 +635,119 @@ enum class IOOperation
     WriteIO
 };
 
+//
+// Allocator for the dense latency counters: committed, demand-zero pages from VirtualAlloc.
+// Elements are default-initialized (no store; VirtualAlloc memory is zero-filled), so a page
+// only becomes resident when a latency in its range is first counted.
+//
+template<typename T>
+struct DemandZeroAllocator
+{
+    typedef T value_type;
+    DemandZeroAllocator() noexcept {}
+    template<typename U> DemandZeroAllocator(const DemandZeroAllocator<U>&) noexcept {}
+
+    T* allocate(size_t n)
+    {
+        void* p = VirtualAlloc(nullptr, n * sizeof(T), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p == nullptr)
+        {
+            throw std::bad_alloc();
+        }
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, size_t) noexcept { VirtualFree(p, 0, MEM_RELEASE); }
+
+    template<typename U> void construct(U* p) noexcept { ::new (static_cast<void*>(p)) U; }
+    template<typename U, typename... Args> void construct(U* p, Args&&... args) { ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...); }
+
+    template<typename U> bool operator==(const DemandZeroAllocator<U>&) const noexcept { return true; }
+    template<typename U> bool operator!=(const DemandZeroAllocator<U>&) const noexcept { return false; }
+};
+
+//
+// Collects IO latencies as raw performance counter ticks without allocating per sample.
+// Durations below c_cDenseTicks are counted in a flat array (one increment per IO);
+// longer durations (the rare tail) fall back to a hash map. After the run the counts are
+// converted into the microsecond Histogram<float> used for reporting, with the same
+// conversion as before, so the resulting histogram is identical to adding each sample
+// directly - but without hash/map node allocation in the IO completion path.
+//
+class LatencyTickCollector
+{
+public:
+    // 2^16 ticks = 6.5ms at the usual 10MHz QPC frequency: 256KiB of counters, committed only
+    // when latency is measured and only for the IO directions a target issues. The pages are
+    // demand-zero and only those covering latencies that occur are touched (tracked per page in
+    // _ullPagesUsed), so the resident cost is typically a few 4KiB pages per array.
+    static constexpr size_t c_cDenseTicks = 1 << 16;
+    static constexpr size_t c_cTicksPerPage = 4096 / sizeof(unsigned);
+    static_assert(c_cDenseTicks / c_cTicksPerPage == 64, "one bit of _ullPagesUsed per page of the dense array");
+
+    void Reserve()
+    {
+        if (_vDense.empty())
+        {
+            try
+            {
+                _vDense.resize(c_cDenseTicks);      // default-initialized: pages stay untouched
+            }
+            catch (const std::bad_alloc&)
+            {
+                // no dense array: every sample goes to the tail map (still exact, only slower)
+            }
+        }
+    }
+
+    void Add(UINT64 ullTicks)
+    {
+        if (ullTicks < _vDense.size())
+        {
+            _vDense[static_cast<size_t>(ullTicks)]++;
+            _ullPagesUsed |= 1ull << (ullTicks / c_cTicksPerPage);
+        }
+        else
+        {
+            _overflow[ullTicks]++;
+        }
+    }
+
+    // Move all collected samples into the histogram (microseconds) and release storage.
+    void FlushTo(Histogram<float>& histogram)
+    {
+        // visit only pages that were written: reading the others would make them resident
+        for (size_t iPage = 0; iPage < 64 && !_vDense.empty(); iPage++)
+        {
+            if ((_ullPagesUsed & (1ull << iPage)) == 0)
+            {
+                continue;
+            }
+            for (size_t i = iPage * c_cTicksPerPage; i < (iPage + 1) * c_cTicksPerPage; i++)
+            {
+                if (_vDense[i])
+                {
+                    histogram.Add(static_cast<float>(PerfTimer::PerfTimeToMicroseconds(static_cast<UINT64>(i))), _vDense[i]);
+                }
+            }
+        }
+
+        for (const auto& e : _overflow)
+        {
+            histogram.Add(static_cast<float>(PerfTimer::PerfTimeToMicroseconds(e.first)), e.second);
+        }
+
+        DenseVector().swap(_vDense);
+        _ullPagesUsed = 0;
+        std::unordered_map<UINT64, unsigned>().swap(_overflow);
+    }
+
+private:
+    typedef vector<unsigned, DemandZeroAllocator<unsigned>> DenseVector;
+
+    DenseVector _vDense;
+    UINT64 _ullPagesUsed = 0;
+    std::unordered_map<UINT64, unsigned> _overflow;
+};
 class TargetResults
 {
 public:
@@ -683,23 +796,23 @@ public:
             return;
         }
 
-        UINT64 ullDuration = ullIoEndTime - ullIoStartTime;;
-        double lfDurationUsec = PerfTimer::PerfTimeToMicroseconds(ullDuration);
+        UINT64 ullDuration = ullIoEndTime - ullIoStartTime;
 
         if (fMeasureLatency)
         {
             if (type == IOOperation::ReadIO)
             {
-                readLatencyHistogram.Add(static_cast<float>(lfDurationUsec));
+                readLatencyTicks.Add(ullDuration);
             }
             else
             {
-                writeLatencyHistogram.Add(static_cast<float>(lfDurationUsec));
+                writeLatencyTicks.Add(ullDuration);
             }
         }
 
         if (fCalculateIopsStdDev)
         {
+            double lfDurationUsec = PerfTimer::PerfTimeToMicroseconds(ullDuration);
             UINT64 ullRelativeCompletionTime = ullIoEndTime - ullSpanStartTime;
 
             if (type == IOOperation::ReadIO)
@@ -724,6 +837,31 @@ public:
 
     Histogram<float> readLatencyHistogram;
     Histogram<float> writeLatencyHistogram;
+
+    // per-IO latency collection during the run; see FlushLatency
+    LatencyTickCollector readLatencyTicks;
+    LatencyTickCollector writeLatencyTicks;
+
+    // Reserve dense counters for the directions in use; samples of an unreserved direction
+    // are still counted correctly (via the tail map), just without the flat array.
+    void ReserveLatency(bool fReads, bool fWrites)
+    {
+        if (fReads)
+        {
+            readLatencyTicks.Reserve();
+        }
+        if (fWrites)
+        {
+            writeLatencyTicks.Reserve();
+        }
+    }
+
+    // Must be called by the owning thread after its IO has stopped, before results are read.
+    void FlushLatency()
+    {
+        readLatencyTicks.FlushTo(readLatencyHistogram);
+        writeLatencyTicks.FlushTo(writeLatencyHistogram);
+    }
 
     IoBucketizer readBucketizer;
     IoBucketizer writeBucketizer;
