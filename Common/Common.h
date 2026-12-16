@@ -636,6 +636,36 @@ enum class IOOperation
 };
 
 //
+// Allocator for the dense latency counters: committed, demand-zero pages from VirtualAlloc.
+// Elements are default-initialized (no store; VirtualAlloc memory is zero-filled), so a page
+// only becomes resident when a latency in its range is first counted.
+//
+template<typename T>
+struct DemandZeroAllocator
+{
+    typedef T value_type;
+    DemandZeroAllocator() noexcept {}
+    template<typename U> DemandZeroAllocator(const DemandZeroAllocator<U>&) noexcept {}
+
+    T* allocate(size_t n)
+    {
+        void* p = VirtualAlloc(nullptr, n * sizeof(T), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p == nullptr)
+        {
+            throw std::bad_alloc();
+        }
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, size_t) noexcept { VirtualFree(p, 0, MEM_RELEASE); }
+
+    template<typename U> void construct(U* p) noexcept { ::new (static_cast<void*>(p)) U; }
+    template<typename U, typename... Args> void construct(U* p, Args&&... args) { ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...); }
+
+    template<typename U> bool operator==(const DemandZeroAllocator<U>&) const noexcept { return true; }
+    template<typename U> bool operator!=(const DemandZeroAllocator<U>&) const noexcept { return false; }
+};
+
+//
 // Collects IO latencies as raw performance counter ticks without allocating per sample.
 // Durations below c_cDenseTicks are counted in a flat array (one increment per IO);
 // longer durations (the rare tail) fall back to a hash map. After the run the counts are
@@ -646,15 +676,26 @@ enum class IOOperation
 class LatencyTickCollector
 {
 public:
-    // 2^16 ticks = 6.5ms at the usual 10MHz QPC frequency; 256KiB of counters, allocated
-    // only when latency is measured and only for the IO directions a target issues.
+    // 2^16 ticks = 6.5ms at the usual 10MHz QPC frequency: 256KiB of counters, committed only
+    // when latency is measured and only for the IO directions a target issues. The pages are
+    // demand-zero and only those covering latencies that occur are touched (tracked per page in
+    // _ullPagesUsed), so the resident cost is typically a few 4KiB pages per array.
     static constexpr size_t c_cDenseTicks = 1 << 16;
+    static constexpr size_t c_cTicksPerPage = 4096 / sizeof(unsigned);
+    static_assert(c_cDenseTicks / c_cTicksPerPage == 64, "one bit of _ullPagesUsed per page of the dense array");
 
     void Reserve()
     {
         if (_vDense.empty())
         {
-            _vDense.resize(c_cDenseTicks, 0);
+            try
+            {
+                _vDense.resize(c_cDenseTicks);      // default-initialized: pages stay untouched
+            }
+            catch (const std::bad_alloc&)
+            {
+                // no dense array: every sample goes to the tail map (still exact, only slower)
+            }
         }
     }
 
@@ -663,6 +704,7 @@ public:
         if (ullTicks < _vDense.size())
         {
             _vDense[static_cast<size_t>(ullTicks)]++;
+            _ullPagesUsed |= 1ull << (ullTicks / c_cTicksPerPage);
         }
         else
         {
@@ -673,11 +715,19 @@ public:
     // Move all collected samples into the histogram (microseconds) and release storage.
     void FlushTo(Histogram<float>& histogram)
     {
-        for (size_t i = 0; i < _vDense.size(); i++)
+        // visit only pages that were written: reading the others would make them resident
+        for (size_t iPage = 0; iPage < 64 && !_vDense.empty(); iPage++)
         {
-            if (_vDense[i])
+            if ((_ullPagesUsed & (1ull << iPage)) == 0)
             {
-                histogram.Add(static_cast<float>(PerfTimer::PerfTimeToMicroseconds(static_cast<UINT64>(i))), _vDense[i]);
+                continue;
+            }
+            for (size_t i = iPage * c_cTicksPerPage; i < (iPage + 1) * c_cTicksPerPage; i++)
+            {
+                if (_vDense[i])
+                {
+                    histogram.Add(static_cast<float>(PerfTimer::PerfTimeToMicroseconds(static_cast<UINT64>(i))), _vDense[i]);
+                }
             }
         }
 
@@ -686,15 +736,18 @@ public:
             histogram.Add(static_cast<float>(PerfTimer::PerfTimeToMicroseconds(e.first)), e.second);
         }
 
-        vector<unsigned>().swap(_vDense);
+        DenseVector().swap(_vDense);
+        _ullPagesUsed = 0;
         std::unordered_map<UINT64, unsigned>().swap(_overflow);
     }
 
 private:
-    vector<unsigned> _vDense;
+    typedef vector<unsigned, DemandZeroAllocator<unsigned>> DenseVector;
+
+    DenseVector _vDense;
+    UINT64 _ullPagesUsed = 0;
     std::unordered_map<UINT64, unsigned> _overflow;
 };
-
 class TargetResults
 {
 public:
