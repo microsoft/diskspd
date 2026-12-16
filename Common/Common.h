@@ -647,7 +647,7 @@ class LatencyTickCollector
 {
 public:
     // 2^16 ticks = 6.5ms at the usual 10MHz QPC frequency; 256KiB of counters, allocated
-    // only when latency is measured.
+    // only when latency is measured and only for the IO directions a target issues.
     static constexpr size_t c_cDenseTicks = 1 << 16;
 
     void Reserve()
@@ -789,10 +789,18 @@ public:
     LatencyTickCollector readLatencyTicks;
     LatencyTickCollector writeLatencyTicks;
 
-    void ReserveLatency()
+    // Reserve dense counters for the directions in use; samples of an unreserved direction
+    // are still counted correctly (via the tail map), just without the flat array.
+    void ReserveLatency(bool fReads, bool fWrites)
     {
-        readLatencyTicks.Reserve();
-        writeLatencyTicks.Reserve();
+        if (fReads)
+        {
+            readLatencyTicks.Reserve();
+        }
+        if (fWrites)
+        {
+            writeLatencyTicks.Reserve();
+        }
     }
 
     // Must be called by the owning thread after its IO has stopped, before results are read.

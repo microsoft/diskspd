@@ -2022,7 +2022,8 @@ DWORD WINAPI threadFunc(LPVOID cookie)
         // preallocate latency counters so that the IO path does not allocate
         if (p->pTimeSpan->GetMeasureLatency())
         {
-            p->pResults->vTargetResults[i].ReserveLatency();
+            const UINT32 ulWriteRatio = p->vTargets[i].GetWriteRatio();
+            p->pResults->vTargetResults[i].ReserveLatency(ulWriteRatio < 100, ulWriteRatio > 0);
         }
 
         //
