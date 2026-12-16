@@ -635,6 +635,66 @@ enum class IOOperation
     WriteIO
 };
 
+//
+// Collects IO latencies as raw performance counter ticks without allocating per sample.
+// Durations below c_cDenseTicks are counted in a flat array (one increment per IO);
+// longer durations (the rare tail) fall back to a hash map. After the run the counts are
+// converted into the microsecond Histogram<float> used for reporting, with the same
+// conversion as before, so the resulting histogram is identical to adding each sample
+// directly - but without hash/map node allocation in the IO completion path.
+//
+class LatencyTickCollector
+{
+public:
+    // 2^16 ticks = 6.5ms at the usual 10MHz QPC frequency; 256KiB of counters, allocated
+    // only when latency is measured.
+    static constexpr size_t c_cDenseTicks = 1 << 16;
+
+    void Reserve()
+    {
+        if (_vDense.empty())
+        {
+            _vDense.resize(c_cDenseTicks, 0);
+        }
+    }
+
+    void Add(UINT64 ullTicks)
+    {
+        if (ullTicks < _vDense.size())
+        {
+            _vDense[static_cast<size_t>(ullTicks)]++;
+        }
+        else
+        {
+            _overflow[ullTicks]++;
+        }
+    }
+
+    // Move all collected samples into the histogram (microseconds) and release storage.
+    void FlushTo(Histogram<float>& histogram)
+    {
+        for (size_t i = 0; i < _vDense.size(); i++)
+        {
+            if (_vDense[i])
+            {
+                histogram.Add(static_cast<float>(PerfTimer::PerfTimeToMicroseconds(static_cast<UINT64>(i))), _vDense[i]);
+            }
+        }
+
+        for (const auto& e : _overflow)
+        {
+            histogram.Add(static_cast<float>(PerfTimer::PerfTimeToMicroseconds(e.first)), e.second);
+        }
+
+        vector<unsigned>().swap(_vDense);
+        std::unordered_map<UINT64, unsigned>().swap(_overflow);
+    }
+
+private:
+    vector<unsigned> _vDense;
+    std::unordered_map<UINT64, unsigned> _overflow;
+};
+
 class TargetResults
 {
 public:
@@ -683,23 +743,23 @@ public:
             return;
         }
 
-        UINT64 ullDuration = ullIoEndTime - ullIoStartTime;;
-        double lfDurationUsec = PerfTimer::PerfTimeToMicroseconds(ullDuration);
+        UINT64 ullDuration = ullIoEndTime - ullIoStartTime;
 
         if (fMeasureLatency)
         {
             if (type == IOOperation::ReadIO)
             {
-                readLatencyHistogram.Add(static_cast<float>(lfDurationUsec));
+                readLatencyTicks.Add(ullDuration);
             }
             else
             {
-                writeLatencyHistogram.Add(static_cast<float>(lfDurationUsec));
+                writeLatencyTicks.Add(ullDuration);
             }
         }
 
         if (fCalculateIopsStdDev)
         {
+            double lfDurationUsec = PerfTimer::PerfTimeToMicroseconds(ullDuration);
             UINT64 ullRelativeCompletionTime = ullIoEndTime - ullSpanStartTime;
 
             if (type == IOOperation::ReadIO)
@@ -724,6 +784,23 @@ public:
 
     Histogram<float> readLatencyHistogram;
     Histogram<float> writeLatencyHistogram;
+
+    // per-IO latency collection during the run; see FlushLatency
+    LatencyTickCollector readLatencyTicks;
+    LatencyTickCollector writeLatencyTicks;
+
+    void ReserveLatency()
+    {
+        readLatencyTicks.Reserve();
+        writeLatencyTicks.Reserve();
+    }
+
+    // Must be called by the owning thread after its IO has stopped, before results are read.
+    void FlushLatency()
+    {
+        readLatencyTicks.FlushTo(readLatencyHistogram);
+        writeLatencyTicks.FlushTo(writeLatencyHistogram);
+    }
 
     IoBucketizer readBucketizer;
     IoBucketizer writeBucketizer;

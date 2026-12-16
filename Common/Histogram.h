@@ -104,6 +104,15 @@ public:
         _samples++;
     }
 
+    void Add(T v, unsigned count)
+    {
+        if (count)
+        {
+            _data[v] += count;
+            _samples += count;
+        }
+    }
+
     void Merge(const Histogram<T> &other)
     {
         for (auto i : other._data)
