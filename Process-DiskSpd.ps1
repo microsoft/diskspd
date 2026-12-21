@@ -62,7 +62,7 @@ function process-result(
 
             $x = [xml](Get-Content $_)
 
-            $lf = $_.fullname -replace '.xml','.lat.tsv'
+            $lf = [System.IO.Path]::ChangeExtension($_.FullName, '.lat.tsv')
 
             if (-not [io.file]::Exists($lf)) {
                 get-latency $x > $lf
