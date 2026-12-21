@@ -74,9 +74,11 @@ Describe 'Process-DiskSpd latency output paths' {
         Set-Content -LiteralPath (Join-Path $inputDirectory $File) -Value $resultXml
         $summary = Join-Path $inputDirectory 'summary.tsv'
 
-        # Match the Windows PowerShell alias when running tests on other platforms.
-        Set-Alias sort Sort-Object
         $ErrorActionPreference = 'Stop'
+        # Match Windows PowerShell on platforms where the sort alias is absent.
+        if (-not (Get-Alias -Name sort -ErrorAction SilentlyContinue)) {
+            Set-Alias sort Sort-Object
+        }
         & $processor -xmlresultpath $inputDirectory -outfile $summary
 
         $latencyFiles = @(Get-ChildItem -LiteralPath $inputDirectory -Filter '*.lat.tsv')
